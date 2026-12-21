@@ -72,7 +72,7 @@ func (source *Source) fetchFromCache() (time.Duration, error) {
 	if bin, err = os.ReadFile(source.cacheFile); err != nil {
 		return 0, err
 	}
-	if sig, err = os.ReadFile(source.cacheFile + ".minisig"); err != nil {
+	if sig, err = os.ReadFile(source.cacheFile + source.minisignKey.SignatureDefaultExtension()); err != nil {
 		return 0, err
 	}
 	if err = source.checkSignature(bin, sig); err != nil {
@@ -97,14 +97,14 @@ func (source *Source) fetchFromCache() (time.Duration, error) {
 	return ttl, nil
 }
 
-func writeSource(f string, bin, sig []byte) error {
+func writeSource(f, sigFile string, bin, sig []byte) error {
 	var err error
 	var fSrc, fSig *safefile.File
 	if fSrc, err = safefile.Create(f, 0o644); err != nil {
 		return err
 	}
 	defer fSrc.Close()
-	if fSig, err = safefile.Create(f+".minisig", 0o644); err != nil {
+	if fSig, err = safefile.Create(sigFile, 0o644); err != nil {
 		return err
 	}
 	defer fSig.Close()
@@ -133,7 +133,7 @@ func (source *Source) updateCache(bin, sig []byte) {
 	source.Unlock()
 
 	if needsWrite {
-		if err := writeSource(file, bin, sig); err != nil {
+		if err := writeSource(file, file+source.minisignKey.SignatureDefaultExtension(), bin, sig); err != nil {
 			dlog.Warnf("Couldn't write cache file [%s]: %s", absPath, err) // an error writing to the cache isn't fatal
 		}
 	}
@@ -192,7 +192,7 @@ func (source *Source) fetchWithCache(xTransport *XTransport) (time.Duration, err
 		dlog.Infof("Source [%s] loading from URL [%s]", source.name, srcURL)
 		sigURL := &url.URL{}
 		*sigURL = *srcURL // deep copy to avoid parsing twice
-		sigURL.Path += ".minisig"
+		sigURL.Path += source.minisignKey.SignatureDefaultExtension()
 		if bin, err = fetchFromURL(xTransport, srcURL); err != nil {
 			dlog.Debugf("Source [%s] failed to download from URL [%s]", source.name, srcURL)
 			continue
@@ -268,7 +268,6 @@ func NewSource(
 // PrefetchSources downloads latest versions of given sources, ensuring they have a valid signature before caching
 func PrefetchSources(xTransport *XTransport, sources []*Source) time.Duration {
 	now := getCurrentTime()
-	interval := MinimumPrefetchInterval
 	for _, source := range sources {
 		source.RLock()
 		refresh := source.refresh
@@ -278,13 +277,30 @@ func PrefetchSources(xTransport *XTransport, sources []*Source) time.Duration {
 		}
 		dlog.Debugf("Prefetching [%s]", source.name)
 		if delay, err := source.fetchWithCache(xTransport); err != nil {
-			dlog.Infof("Prefetching [%s] failed: %v, will retry in %v", source.name, err, interval)
+			dlog.Infof("Prefetching [%s] failed: %v, will retry in %v", source.name, err, MinimumPrefetchInterval)
 		} else {
 			dlog.Debugf("Prefetching [%s] succeeded, next update in %v min", source.name, delay)
-			if delay >= MinimumPrefetchInterval && (interval == MinimumPrefetchInterval || interval > delay) {
-				interval = delay
-			}
 		}
+	}
+	now = getCurrentTime()
+	var nextRefresh time.Time
+	for _, source := range sources {
+		source.RLock()
+		refresh := source.refresh
+		source.RUnlock()
+		if refresh.IsZero() {
+			continue
+		}
+		if nextRefresh.IsZero() || refresh.Before(nextRefresh) {
+			nextRefresh = refresh
+		}
+	}
+	if nextRefresh.IsZero() {
+		return MinimumPrefetchInterval
+	}
+	interval := nextRefresh.Sub(now)
+	if interval < MinimumPrefetchInterval {
+		return MinimumPrefetchInterval
 	}
 	return interval
 }
